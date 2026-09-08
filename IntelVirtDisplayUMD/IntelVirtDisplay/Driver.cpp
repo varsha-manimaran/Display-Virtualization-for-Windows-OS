@@ -119,6 +119,54 @@ static IDDCX_TARGET_MODE CreateIddCxTargetMode(DWORD Width, DWORD Height, DWORD 
 	return Mode;
 }
 
+static NTSTATUS UpdateConnectedMonitorModes(UINT connector_index, const IndirectSampleMonitor &updated_monitor)
+{
+	TRACING();
+
+	if (connector_index >= intelvirtdisplay_monitor_count) {
+		ERR("Invalid connector index %u\n", connector_index);
+		return STATUS_INVALID_PARAMETER;
+	}
+
+	IDDCX_MONITOR monitor_object = g_monitorobject_list[connector_index];
+	if (monitor_object == NULL) {
+		ERR("No monitor object exists for connector %u\n", connector_index);
+		return STATUS_INVALID_DEVICE_STATE;
+	}
+
+	if (updated_monitor.modes_count == 0 || updated_monitor.modes_count > IndirectSampleMonitor::szModeList) {
+		ERR("Invalid mode count %u for connector %u\n", updated_monitor.modes_count, connector_index);
+		return STATUS_INVALID_PARAMETER;
+	}
+
+	vector<IDDCX_TARGET_MODE> target_modes;
+	target_modes.reserve(updated_monitor.modes_count);
+
+	for (DWORD mode_index = 0; mode_index < updated_monitor.modes_count; mode_index++) {
+		const IndirectSampleMonitor::SampleMonitorMode &mode = updated_monitor.pModeList[mode_index];
+		target_modes.push_back(CreateIddCxTargetMode(mode.Width, mode.Height, mode.VSync));
+	}
+
+	IDARG_IN_UPDATEMODES update_modes = {};
+	update_modes.Reason = IDDCX_UPDATE_REASON_OTHER;
+	update_modes.TargetModeCount = (UINT)target_modes.size();
+	update_modes.pTargetModes = target_modes.data();
+
+	NTSTATUS status = IddCxMonitorUpdateModes(monitor_object, &update_modes);
+	if (!NT_SUCCESS(status)) {
+		ERR("IddCxMonitorUpdateModes failed for connector %u: 0x%X\n", connector_index, status);
+		return status;
+	}
+
+	IndirectSampleMonitor &cached_monitor = g_monitors[connector_index];
+	memcpy_s(cached_monitor.pModeList, sizeof(cached_monitor.pModeList), updated_monitor.pModeList,
+			 sizeof(updated_monitor.pModeList));
+	cached_monitor.modes_count = updated_monitor.modes_count;
+	cached_monitor.ulPreferredModeIdx = updated_monitor.ulPreferredModeIdx;
+
+	return STATUS_SUCCESS;
+}
+
 #pragma endregion
 
 extern "C" DRIVER_INITIALIZE DriverEntry;
@@ -1915,6 +1963,12 @@ int hpd_event_create(IDDCX_ADAPTER AdapterObject)
 
 	pDeviceContextWrapper->pContext->FinishInit(PRIMARY_IDD_INDEX);
 
+	// Synchronize the comparison cache with the monitor created above so the HPD loop
+	// does not mistake the already-connected primary monitor for a new arrival.
+	minfo[PRIMARY_IDD_INDEX].status = TRUE;
+	memcpy_s(minfo[PRIMARY_IDD_INDEX].pEdidBlock, minfo->szEdidBlock, g_monitors[PRIMARY_IDD_INDEX].pEdidBlock,
+			 minfo->szEdidBlock);
+
 	// Default IDD monitor will be enabled at this time. so setting disp_count to 1.
 	WaitForSingleObject(hDispMutex, INFINITE);
 	pSharedMem->disp_count = 1;
@@ -1935,6 +1989,7 @@ int hpd_event_create(IDDCX_ADAPTER AdapterObject)
 		if (waitstatus == WAIT_OBJECT_0) {
 			if (d_edid) {
 				DBGPRINT("call depature for Primary Index");
+				minfo[PRIMARY_IDD_INDEX].status = FALSE;
 				IddCxMonitorDeparture(g_monitorobject_list[PRIMARY_IDD_INDEX]);
 				g_monitorobject_list[PRIMARY_IDD_INDEX] = NULL;
 				d_edid = FALSE;
@@ -1982,16 +2037,20 @@ int hpd_event_create(IDDCX_ADAPTER AdapterObject)
 					if (memcmp(minfo[count].pEdidBlock, g_monitors[count].pEdidBlock, minfo->szEdidBlock) != 0) {
 						DBGPRINT("EDID changed for display = %d\n", count);
 
-						// Reset the edid block and copy the new edid block
-						memset(minfo[count].pEdidBlock, 0, minfo[count].szEdidBlock);
-						memcpy_s(minfo[count].pEdidBlock, minfo->szEdidBlock, g_monitors[count].pEdidBlock,
-								 minfo->szEdidBlock);
+						NTSTATUS update_status = UpdateConnectedMonitorModes((UINT)count, g_monitors[count]);
 
-						// Remove the display and connect it again with fresh EDID
-						IddCxMonitorDeparture(g_monitorobject_list[count]);
-						g_monitorobject_list[count] = NULL;
-						pDeviceContextWrapper->pContext->FinishInit(count);
-						do_set_event = TRUE;
+						if (NT_SUCCESS(update_status)) {
+							// Reset the edid block and copy the new edid block only after the in-place
+							// mode update has succeeded, so a failed update retries on the next HPD event.
+							memset(minfo[count].pEdidBlock, 0, minfo[count].szEdidBlock);
+							memcpy_s(minfo[count].pEdidBlock, minfo->szEdidBlock, g_monitors[count].pEdidBlock,
+									 minfo->szEdidBlock);
+							do_set_event = TRUE;
+						} else {
+							ERR("UpdateConnectedMonitorModes failed for DISPLAY = %d: 0x%X; retaining cached EDID and "
+								"retrying on the next HPD event\n",
+								count, update_status);
+						}
 					} else {
 						DBGPRINT("No changes in DISPLAY = %d\n", count);
 					}
