@@ -119,6 +119,62 @@ static IDDCX_TARGET_MODE CreateIddCxTargetMode(DWORD Width, DWORD Height, DWORD 
 	return Mode;
 }
 
+/*******************************************************************************
+ *
+ * Description
+ *
+ * PublishPendingResolution - Writes the connected monitor's
+ * currently preferred mode into the DISP_INFO shared-memory section and marks
+ * it pending, so IntelVirtDisplayEnabler can apply it as the active Windows
+ * resolution via SetDisplayConfig. Must be called only after
+ * UpdateConnectedMonitorModes() has already succeeded for this connector.
+ *
+ * Parameters
+ * pSharedMem  -- pointer to the mapped DISP_INFO shared-memory section
+ * hDispMutex  -- named mutex protecting pSharedMem
+ * connector_index -- connector whose resolution changed
+ * updated_monitor -- cached monitor info with the new mode list/preferred idx
+ *
+ * Return val
+ * void
+ *
+ ******************************************************************************/
+static void PublishPendingResolution(struct disp_info *pSharedMem, HANDLE hDispMutex, UINT connector_index,
+									 const IndirectSampleMonitor &updated_monitor)
+{
+	TRACING();
+
+	if (pSharedMem == NULL || hDispMutex == NULL) {
+		ERR("Shared memory or mutex not available; skipping resolution publish for connector %u\n", connector_index);
+		return;
+	}
+
+	if (connector_index >= MAX_SCAN_OUT) {
+		ERR("Invalid connector index %u for shared memory publish\n", connector_index);
+		return;
+	}
+
+	if (updated_monitor.ulPreferredModeIdx >= updated_monitor.modes_count) {
+		ERR("Invalid preferred mode index %u (count = %u) for connector %u\n", updated_monitor.ulPreferredModeIdx,
+			updated_monitor.modes_count, connector_index);
+		return;
+	}
+
+	const IndirectSampleMonitor::SampleMonitorMode &preferred_mode =
+		updated_monitor.pModeList[updated_monitor.ulPreferredModeIdx];
+
+	WaitForSingleObject(hDispMutex, INFINITE);
+	pSharedMem->target_resolution[connector_index].width = preferred_mode.Width;
+	pSharedMem->target_resolution[connector_index].height = preferred_mode.Height;
+	pSharedMem->target_resolution[connector_index].refresh_rate = preferred_mode.VSync;
+	pSharedMem->target_resolution[connector_index].enabled = TRUE;
+	pSharedMem->target_resolution[connector_index].pending = TRUE;
+	ReleaseMutex(hDispMutex);
+
+	DBGPRINT("Published pending resolution for connector %u: %ux%u@%u\n", connector_index, preferred_mode.Width,
+			 preferred_mode.Height, preferred_mode.VSync);
+}
+
 static NTSTATUS UpdateConnectedMonitorModes(UINT connector_index, const IndirectSampleMonitor &updated_monitor)
 {
 	TRACING();
@@ -1868,16 +1924,19 @@ int hpd_event_create(IDDCX_ADAPTER AdapterObject)
 
 	// Create Security Descriptor for DISP_INFO shared memory section.
 	// Grants full section access to Local System (SY) and Local Service (LS),
-	// and read-only map access to the interactive user (IU).
+	// and read/write map access to the interactive user (IU). Read/write is
+	// required so IntelVirtDisplayEnabler can clear the `pending` flag in
+	// disp_target_resolution after a successful SetDisplayConfig.
 	PSECURITY_DESCRIPTOR shm_psd = NULL;
 	if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-			L"D:(A;;0x000F001F;;;SY)(A;;0x000F001F;;;LS)(A;;0x00000004;;;IU)", SDDL_REVISION_1, &shm_psd, NULL)) {
+			L"D:(A;;0x000F001F;;;SY)(A;;0x000F001F;;;LS)(A;;0x00000006;;;IU)", SDDL_REVISION_1, &shm_psd, NULL)) {
 		ERR("Failed to create security descriptor for shared memory, error: %d\n", GetLastError());
 		CloseHandle(dve_event);
 		CloseHandle(hp_event);
 		CloseHandle(hp_terminate_event);
 		return INTELVIRTDISPLAYUMD_FAILURE;
 	}
+
 
 	SECURITY_ATTRIBUTES secAttr = {0};
 	secAttr.nLength = sizeof(secAttr);
@@ -2045,6 +2104,11 @@ int hpd_event_create(IDDCX_ADAPTER AdapterObject)
 							memset(minfo[count].pEdidBlock, 0, minfo[count].szEdidBlock);
 							memcpy_s(minfo[count].pEdidBlock, minfo->szEdidBlock, g_monitors[count].pEdidBlock,
 									 minfo->szEdidBlock);
+
+							// Phase D: hand off the new preferred resolution to the Enabler so it can
+							// become the active Windows mode via SetDisplayConfig.
+							PublishPendingResolution(pSharedMem, hDispMutex, (UINT)count, g_monitors[count]);
+
 							do_set_event = TRUE;
 						} else {
 							ERR("UpdateConnectedMonitorModes failed for DISPLAY = %d: 0x%X; retaining cached EDID and "
@@ -2054,7 +2118,6 @@ int hpd_event_create(IDDCX_ADAPTER AdapterObject)
 					} else {
 						DBGPRINT("No changes in DISPLAY = %d\n", count);
 					}
-
 				} else {
 					DBGPRINT("No changes in DISPLAY = %d\n", count);
 				}
