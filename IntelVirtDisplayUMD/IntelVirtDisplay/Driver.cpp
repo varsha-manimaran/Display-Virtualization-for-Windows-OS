@@ -83,6 +83,8 @@ Microsoft::WRL::Wrappers::Event g_intelvirtdisplay_cursor_os_event[MAX_SCAN_OUT]
 #define CURSOR_MAX_HEIGHT 128
 #define INITIAL_CURSOR_SHAPE_ID 0
 #define INTELVIRTDISPLAY_CURSOREVENT_WAIT_TIMEOUT 16 // 16ms wait timeout for the IDD cursor event
+#define EDID_IDENTITY_OFFSET 8 // EDID manufacturer/product/serial identity fields start here
+#define EDID_IDENTITY_SIZE 10  // Size of the EDID identity fields used to detect a monitor change
 
 #pragma endregion
 
@@ -1658,6 +1660,59 @@ _Use_decl_annotations_ NTSTATUS IntelVirtDisplayUMDAdapterCommitModes(IDDCX_ADAP
 	return STATUS_SUCCESS;
 }
 
+/*******************************************************************************
+ *
+ * Description
+ *
+ * find_monitor_for_description - Maps a monitor description supplied by the OS
+ * back onto the g_monitors[] entry that owns it.
+ *
+ * A resize rewrites the EDID detailed timing descriptor, but IddCx has no way to
+ * replace the description it captured at IddCxMonitorCreate. The OS therefore
+ * keeps handing back the original EDID while g_monitors[] already holds the new
+ * one, so an exact comparison stops matching after the first resize. Falling
+ * back to the EDID identity bytes keeps the right monitor resolved, they are the
+ * manufacturer id, product code, serial number and manufacture date and are
+ * stable across a resize.
+ *
+ * Parameters
+ * pDescription - EDID block supplied by the OS
+ * DataSize - size of the supplied EDID block
+ *
+ * Return val
+ * int - index into g_monitors[], or -1 when nothing matched
+ *
+ ******************************************************************************/
+// Offset and length of the EDID identity fields, bytes 8..17 hold the
+// manufacturer id, product code, serial number and week/year of manufacture.
+#define EDID_IDENTITY_OFFSET 8
+#define EDID_IDENTITY_SIZE 10
+
+static int find_monitor_for_description(const BYTE *pDescription, size_t DataSize)
+{
+	if ((pDescription == NULL) || (DataSize != IndirectSampleMonitor::szEdidBlock) || (g_monitors == NULL)) {
+		return -1;
+	}
+
+	for (DWORD idx = 0; idx < intelvirtdisplay_monitor_count; idx++) {
+		if (memcmp(pDescription, g_monitors[idx].pEdidBlock, IndirectSampleMonitor::szEdidBlock) == 0) {
+			return (int)idx;
+		}
+	}
+
+	// No exact match, so the description is a pre-resize snapshot. Resolve it by
+	// monitor identity instead and report the current mode list for that monitor.
+	for (DWORD idx = 0; idx < intelvirtdisplay_monitor_count; idx++) {
+		if (memcmp(pDescription + EDID_IDENTITY_OFFSET, g_monitors[idx].pEdidBlock + EDID_IDENTITY_OFFSET,
+				   EDID_IDENTITY_SIZE) == 0) {
+			DBGPRINT("Description is stale for monitor %d, matched on EDID identity\n", idx);
+			return (int)idx;
+		}
+	}
+
+	return -1;
+}
+
 _Use_decl_annotations_ NTSTATUS IntelVirtDisplayUMDParseMonitorDescription(
 	const IDARG_IN_PARSEMONITORDESCRIPTION *pInArgs, IDARG_OUT_PARSEMONITORDESCRIPTION *pOutArgs)
 {
@@ -1666,31 +1721,29 @@ _Use_decl_annotations_ NTSTATUS IntelVirtDisplayUMDParseMonitorDescription(
 	if (pInArgs->MonitorDescription.DataSize != IndirectSampleMonitor::szEdidBlock)
 		return STATUS_INVALID_PARAMETER;
 
-	for (DWORD SampleMonitorIdx = 0; SampleMonitorIdx < intelvirtdisplay_monitor_count; SampleMonitorIdx++) {
-		if (memcmp(pInArgs->MonitorDescription.pData, g_monitors[SampleMonitorIdx].pEdidBlock,
-				   IndirectSampleMonitor::szEdidBlock) != 0) {
-			continue;
-		}
-
-		const DWORD mode_count = g_monitors[SampleMonitorIdx].modes_count;
-		pOutArgs->MonitorModeBufferOutputCount = mode_count;
-
-		if (pInArgs->MonitorModeBufferInputCount < mode_count) {
-			return (pInArgs->MonitorModeBufferInputCount > 0) ? STATUS_BUFFER_TOO_SMALL : STATUS_SUCCESS;
-		}
-
-		for (DWORD ModeIndex = 0; ModeIndex < mode_count; ModeIndex++) {
-			pInArgs->pMonitorModes[ModeIndex] = CreateIddCxMonitorMode(
-				g_monitors[SampleMonitorIdx].pModeList[ModeIndex].Width,
-				g_monitors[SampleMonitorIdx].pModeList[ModeIndex].Height,
-				g_monitors[SampleMonitorIdx].pModeList[ModeIndex].VSync, IDDCX_MONITOR_MODE_ORIGIN_MONITORDESCRIPTOR);
-		}
-
-		pOutArgs->PreferredMonitorModeIdx = g_monitors[SampleMonitorIdx].ulPreferredModeIdx;
-		return STATUS_SUCCESS;
+	int SampleMonitorIdx =
+		find_monitor_for_description((const BYTE *)pInArgs->MonitorDescription.pData,
+									 pInArgs->MonitorDescription.DataSize);
+	if (SampleMonitorIdx < 0) {
+		return STATUS_INVALID_PARAMETER;
 	}
 
-	return STATUS_INVALID_PARAMETER;
+	const DWORD mode_count = g_monitors[SampleMonitorIdx].modes_count;
+	pOutArgs->MonitorModeBufferOutputCount = mode_count;
+
+	if (pInArgs->MonitorModeBufferInputCount < mode_count) {
+		return (pInArgs->MonitorModeBufferInputCount > 0) ? STATUS_BUFFER_TOO_SMALL : STATUS_SUCCESS;
+	}
+
+	for (DWORD ModeIndex = 0; ModeIndex < mode_count; ModeIndex++) {
+		pInArgs->pMonitorModes[ModeIndex] = CreateIddCxMonitorMode(
+			g_monitors[SampleMonitorIdx].pModeList[ModeIndex].Width,
+			g_monitors[SampleMonitorIdx].pModeList[ModeIndex].Height,
+			g_monitors[SampleMonitorIdx].pModeList[ModeIndex].VSync, IDDCX_MONITOR_MODE_ORIGIN_MONITORDESCRIPTOR);
+	}
+
+	pOutArgs->PreferredMonitorModeIdx = g_monitors[SampleMonitorIdx].ulPreferredModeIdx;
+	return STATUS_SUCCESS;
 }
 
 _Use_decl_annotations_ NTSTATUS IntelVirtDisplayUMDMonitorGetDefaultModes(IDDCX_MONITOR MonitorObject,
@@ -1727,7 +1780,6 @@ _Use_decl_annotations_ NTSTATUS IntelVirtDisplayUMDMonitorQueryModes(IDDCX_MONIT
 															 const IDARG_IN_QUERYTARGETMODES *pInArgs,
 															 IDARG_OUT_QUERYTARGETMODES *pOutArgs)
 {
-	UNREFERENCED_PARAMETER(MonitorObject);
 	TRACING();
 
 	vector<IDDCX_TARGET_MODE> TargetModes;
@@ -1736,29 +1788,43 @@ _Use_decl_annotations_ NTSTATUS IntelVirtDisplayUMDMonitorQueryModes(IDDCX_MONIT
 	// monitor's descriptor and instead are based on the static processing capability of the device. The OS will
 	// report the available set of modes for a given output as the intersection of monitor modes with target modes.
 
-	DWORD SampleMonitorIdx = 0;
-	for (SampleMonitorIdx = 0; SampleMonitorIdx < intelvirtdisplay_monitor_count; SampleMonitorIdx++) {
-		if (memcmp(pInArgs->MonitorDescription.pData, g_monitors[SampleMonitorIdx].pEdidBlock,
-				   IndirectSampleMonitor::szEdidBlock) == 0) {
-			// Copy the known modes to the output buffer
-			for (DWORD ModeIndex = 0; ModeIndex < g_monitors[SampleMonitorIdx].modes_count; ModeIndex++) {
-				if (SampleMonitorIdx < intelvirtdisplay_monitor_count) {
-					TargetModes.push_back(
-						CreateIddCxTargetMode(g_monitors[SampleMonitorIdx].pModeList[ModeIndex].Width,
-											  g_monitors[SampleMonitorIdx].pModeList[ModeIndex].Height,
-											  g_monitors[SampleMonitorIdx].pModeList[ModeIndex].VSync));
-				}
+	int SampleMonitorIdx =
+		find_monitor_for_description((const BYTE *)pInArgs->MonitorDescription.pData,
+									 pInArgs->MonitorDescription.DataSize);
+
+	// The description did not resolve, so fall back to the connector this monitor
+	// object was created for. That is an exact mapping and keeps the current mode
+	// list reported instead of failing the query.
+	if (SampleMonitorIdx < 0) {
+		auto *pMonitorContextWrapper = WdfObjectGet_IndirectMonitorContextWrapper(MonitorObject);
+		for (DWORD idx = 0; idx < intelvirtdisplay_monitor_count; idx++) {
+			if ((pMonitorContextWrapper != NULL) && (pMonitorContextWrapper->pContext != NULL) &&
+				(g_monitorobject_list[idx] == MonitorObject)) {
+				SampleMonitorIdx = (int)idx;
+				DBGPRINT("QueryModes: description unresolved, using connector %d\n", idx);
+				break;
 			}
-			pOutArgs->TargetModeBufferOutputCount = (UINT)TargetModes.size();
-			if (pInArgs->TargetModeBufferInputCount >= TargetModes.size()) {
-				copy(TargetModes.begin(), TargetModes.end(), pInArgs->pTargetModes);
-			}
-			return STATUS_SUCCESS;
 		}
 	}
 
-	// This EDID block does not belong to the monitors we reported earlier
-	return STATUS_INVALID_PARAMETER;
+	if (SampleMonitorIdx < 0) {
+		// This EDID block does not belong to the monitors we reported earlier
+		return STATUS_INVALID_PARAMETER;
+	}
+
+	// Copy the known modes to the output buffer
+	for (DWORD ModeIndex = 0; ModeIndex < g_monitors[SampleMonitorIdx].modes_count; ModeIndex++) {
+		TargetModes.push_back(CreateIddCxTargetMode(g_monitors[SampleMonitorIdx].pModeList[ModeIndex].Width,
+													g_monitors[SampleMonitorIdx].pModeList[ModeIndex].Height,
+													g_monitors[SampleMonitorIdx].pModeList[ModeIndex].VSync));
+	}
+
+	pOutArgs->TargetModeBufferOutputCount = (UINT)TargetModes.size();
+	if (pInArgs->TargetModeBufferInputCount >= TargetModes.size()) {
+		copy(TargetModes.begin(), TargetModes.end(), pInArgs->pTargetModes);
+	}
+
+	return STATUS_SUCCESS;
 }
 
 _Use_decl_annotations_ NTSTATUS IntelVirtDisplayUMDMonitorAssignSwapChain(IDDCX_MONITOR MonitorObject,
@@ -1886,9 +1952,8 @@ int hpd_event_create(IDDCX_ADAPTER AdapterObject)
 
 	// Create Security Descriptor for DISP_INFO shared memory section.
 	// Grants full section access to Local System (SY) and Local Service (LS),
-	// and read/write map access to the interactive user (IU). Read/write is
-	// required so IntelVirtDisplayEnabler can clear the `pending` flag in
-	// disp_target_resolution after a successful SetDisplayConfig.
+	// and read/write map access to the interactive user (IU), the enabler has to
+	// clear the pending flag once a published resize has been applied.
 	PSECURITY_DESCRIPTOR shm_psd = NULL;
 	if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
 			L"D:(A;;0x000F001F;;;SY)(A;;0x000F001F;;;LS)(A;;0x00000006;;;IU)", SDDL_REVISION_1, &shm_psd, NULL)) {
@@ -1898,7 +1963,6 @@ int hpd_event_create(IDDCX_ADAPTER AdapterObject)
 		CloseHandle(hp_terminate_event);
 		return INTELVIRTDISPLAYUMD_FAILURE;
 	}
-
 
 	SECURITY_ATTRIBUTES secAttr = {0};
 	secAttr.nLength = sizeof(secAttr);
@@ -2079,9 +2143,16 @@ int hpd_event_create(IDDCX_ADAPTER AdapterObject)
 						} else {
 							ERR("update modes failed for DISPLAY = %d, retaining cached EDID for retry\n", count);
 						}
+						//} else {
+						//	// Remove the display and connect it again with fresh EDID
+						//	IddCxMonitorDeparture(g_monitorobject_list[count]);
+						//	g_monitorobject_list[count] = NULL;
+						//	pDeviceContextWrapper->pContext->FinishInit(count);
+						//}
 					} else {
 						DBGPRINT("No changes in DISPLAY = %d\n", count);
 					}
+
 				} else {
 					DBGPRINT("No changes in DISPLAY = %d\n", count);
 				}
