@@ -128,7 +128,7 @@ int intelvirtdisplayenabler_init()
 			ERR("shared mem read failed");
 			goto end;
 		}
-		DBGPRINT("width = %d, height = %d, pending = %d\n", dinfo.target_resolution[0].width, dinfo.target_resolution[0].height, dinfo.target_resolution[0].pending);
+		DBGPRINT("width = %d, height = %d, pending = %d\n", dinfo.width[0], dinfo.height[0], dinfo.pending[0]);
 		/* Step 1: Retrieve information about all possible display paths for all display devices */
 		if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, path_list.data(), &mode_count, mode_list.data(),
 							   nullptr) != ERROR_SUCCESS) {
@@ -323,7 +323,7 @@ int ClearPendingResolutions(UINT updated_connector_mask)
 	WaitForSingleObject(hDispMutex, INFINITE);
 	for (UINT connector_index = 0; connector_index < MAX_SCAN_OUT; connector_index++) {
 		if (updated_connector_mask & (1u << connector_index)) {
-			pSharedMem->target_resolution[connector_index].pending = FALSE;
+			pSharedMem->pending[connector_index] = FALSE;
 		}
 	}
 	ReleaseMutex(hDispMutex);
@@ -364,9 +364,9 @@ UINT ApplyTargetResolutions(const disp_info *pdinfo, std::vector<DISPLAYCONFIG_P
 	UINT updated_connector_mask = 0;
 	const UINT connector_index = 0; // Single-monitor assumption; see note above.
 
-	if (!pdinfo->target_resolution[connector_index].enabled || !pdinfo->target_resolution[connector_index].pending) {
-		return updated_connector_mask;
-	}
+    if (!pdinfo->pending[connector_index]) {
+        return updated_connector_mask;
+    }
 
 	for (auto &path : path_list) {
 		DISPLAYCONFIG_TARGET_BASE_TYPE baseType = {};
@@ -383,9 +383,9 @@ UINT ApplyTargetResolutions(const disp_info *pdinfo, std::vector<DISPLAYCONFIG_P
 			continue;
 		}
 
-		const UINT32 width = pdinfo->target_resolution[connector_index].width;
-		const UINT32 height = pdinfo->target_resolution[connector_index].height;
-		const DWORD refresh_rate = pdinfo->target_resolution[connector_index].refresh_rate;
+		const UINT32 width = pdinfo->width[connector_index];
+        const UINT32 height = pdinfo->height[connector_index];
+        const DWORD refresh_rate = pdinfo->refresh_rate[connector_index];
 
 		DISPLAYCONFIG_MODE_INFO &source_mode = mode_list[path.sourceInfo.modeInfoIdx];
 		source_mode.sourceMode.width = width;

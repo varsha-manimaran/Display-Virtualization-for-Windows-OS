@@ -164,11 +164,10 @@ static void PublishPendingResolution(struct disp_info *pSharedMem, HANDLE hDispM
 		updated_monitor.pModeList[updated_monitor.ulPreferredModeIdx];
 
 	WaitForSingleObject(hDispMutex, INFINITE);
-	pSharedMem->target_resolution[connector_index].width = preferred_mode.Width;
-	pSharedMem->target_resolution[connector_index].height = preferred_mode.Height;
-	pSharedMem->target_resolution[connector_index].refresh_rate = preferred_mode.VSync;
-	pSharedMem->target_resolution[connector_index].enabled = TRUE;
-	pSharedMem->target_resolution[connector_index].pending = TRUE;
+	pSharedMem->width[connector_index] = preferred_mode.Width;
+	pSharedMem->height[connector_index] = preferred_mode.Height;
+	pSharedMem->refresh_rate[connector_index] = preferred_mode.VSync;
+	pSharedMem->pending[connector_index] = TRUE;
 	ReleaseMutex(hDispMutex);
 
 	DBGPRINT("Published pending resolution for connector %u: %ux%u@%u\n", connector_index, preferred_mode.Width,
