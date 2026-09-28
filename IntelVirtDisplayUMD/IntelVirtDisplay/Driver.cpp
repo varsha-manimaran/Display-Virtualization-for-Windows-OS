@@ -47,6 +47,17 @@ HANDLE g_hpdthread_handle = NULL;
 
 IDDCX_MONITOR g_monitorobject_list[MAX_SCAN_OUT] = {0};
 
+// Display target identity per connector, captured from IddCxMonitorArrival and
+// invalidated on departure. Published to the enabler so it can match a resize
+// request onto the owning display path.
+struct monitor_identity
+{
+	LUID adapter_id;
+	UINT32 target_id;
+	BOOL valid;
+};
+static struct monitor_identity g_monitor_identity[MAX_SCAN_OUT] = {};
+
 BOOL hwcursorsupported = TRUE;
 
 #pragma region SampleMonitors
@@ -1545,6 +1556,17 @@ void IndirectDeviceContext::FinishInit(UINT ConnectorIndex)
 		Status = IddCxMonitorArrival(MonitorCreateOut.MonitorObject, &ArrivalOut);
 		if (!(NT_SUCCESS(Status))) {
 			ERR(" Monitor Arrival failed with  error 0x%X\n", Status);
+			g_monitor_identity[ConnectorIndex].valid = FALSE;
+		} else {
+			// Arrival is the only place the OS hands out the display target identity for
+			// this connector. Cache it so a resize request can be matched onto the exact
+			// display path instead of relying on the path enumeration order.
+			g_monitor_identity[ConnectorIndex].adapter_id = ArrivalOut.OsAdapterLuid;
+			g_monitor_identity[ConnectorIndex].target_id = ArrivalOut.OsTargetId;
+			g_monitor_identity[ConnectorIndex].valid = TRUE;
+			DBGPRINT("DISPLAY = %d identity adapter=%08X:%08X target=%d\n", ConnectorIndex,
+					 (UINT)ArrivalOut.OsAdapterLuid.HighPart, (UINT)ArrivalOut.OsAdapterLuid.LowPart,
+					 ArrivalOut.OsTargetId);
 		}
 		g_monitorobject_list[ConnectorIndex] = MonitorCreateOut.MonitorObject;
 	} else {
@@ -2050,6 +2072,7 @@ int hpd_event_create(IDDCX_ADAPTER AdapterObject)
 				minfo[PRIMARY_IDD_INDEX].status = FALSE;
 				IddCxMonitorDeparture(g_monitorobject_list[PRIMARY_IDD_INDEX]);
 				g_monitorobject_list[PRIMARY_IDD_INDEX] = NULL;
+				g_monitor_identity[PRIMARY_IDD_INDEX].valid = FALSE;
 				d_edid = FALSE;
 			}
 			hdata.screen_present[3] = {0};
@@ -2068,6 +2091,7 @@ int hpd_event_create(IDDCX_ADAPTER AdapterObject)
 						DBGPRINT("call depature for DISPLAY = %d\n", count);
 						IddCxMonitorDeparture(g_monitorobject_list[count]);
 						g_monitorobject_list[count] = NULL;
+						g_monitor_identity[count].valid = FALSE;
 						memset(minfo[count].pEdidBlock, 0, minfo[count].szEdidBlock);
 						dinfo.disp_count--;
 					} else {
@@ -2126,6 +2150,13 @@ int hpd_event_create(IDDCX_ADAPTER AdapterObject)
 				DBGPRINT("disp_count = %d", dinfo.disp_count);
 				WaitForSingleObject(hDispMutex, INFINITE);
 				pSharedMem->disp_count = dinfo.disp_count;
+				// Publish the display target identity every time, the enabler needs it to
+				// match the connector onto the owning display path.
+				for (count = 0; count < MAX_SCAN_OUT; count++) {
+					pSharedMem->adapter_id[count] = g_monitor_identity[count].adapter_id;
+					pSharedMem->target_id[count] = g_monitor_identity[count].target_id;
+					pSharedMem->identity_valid[count] = g_monitor_identity[count].valid ? 1 : 0;
+				}
 				ReleaseMutex(hDispMutex);
 				status = SetEvent(dve_event);
 				if (status == NULL) {
@@ -2149,6 +2180,7 @@ int hpd_event_create(IDDCX_ADAPTER AdapterObject)
 			minfo[count].status = FALSE;
 			IddCxMonitorDeparture(g_monitorobject_list[count]);
 			g_monitorobject_list[count] = NULL;
+			g_monitor_identity[count].valid = FALSE;
 		}
 	}
 
