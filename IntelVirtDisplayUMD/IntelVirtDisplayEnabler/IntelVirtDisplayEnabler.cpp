@@ -269,60 +269,6 @@ int GetDisplayCount(disp_info *pdinfo)
  *
  * Description
  *
- * ClearPendingResolutions - Phase D helper. Clears the `pending` flag for each
- * connector whose bit is set in updated_connector_mask. Called only after
- * SetDisplayConfig has successfully applied the corresponding resolutions.
- *
- * Parameters
- * updated_connector_mask -- bit i set means connector i was applied successfully
- *
- * Return val
- * int - 0 == SUCCESS, -1 = ERROR
- *
- ******************************************************************************/
-int ClearPendingResolutions(UINT updated_connector_mask)
-{
-	HANDLE hSharedMem = OpenFileMapping(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, DISP_INFO);
-	if (hSharedMem == NULL) {
-		ERR("Failed to open shared memory section for clearing pending state (%d)\n", GetLastError());
-		return INTELVIRTDISPLAYENABLER_FAILURE;
-	}
-
-	struct disp_info *pSharedMem =
-		(struct disp_info *)MapViewOfFile(hSharedMem, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, 0);
-	if (pSharedMem == NULL) {
-		ERR("Failed to map view of shared memory section for clearing pending state (%d)\n", GetLastError());
-		CloseHandle(hSharedMem);
-		return INTELVIRTDISPLAYENABLER_FAILURE;
-	}
-
-	HANDLE hDispMutex = OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, DISP_INFO_MUTEX);
-	if (hDispMutex == NULL) {
-		ERR("Failed to open named mutex for clearing pending state (%d)\n", GetLastError());
-		UnmapViewOfFile(pSharedMem);
-		CloseHandle(hSharedMem);
-		return INTELVIRTDISPLAYENABLER_FAILURE;
-	}
-
-	WaitForSingleObject(hDispMutex, INFINITE);
-	for (UINT connector_index = 0; connector_index < MAX_SCAN_OUT; connector_index++) {
-		if (updated_connector_mask & (1u << connector_index)) {
-			pSharedMem->pending[connector_index] = FALSE;
-		}
-	}
-	ReleaseMutex(hDispMutex);
-
-	CloseHandle(hDispMutex);
-	UnmapViewOfFile(pSharedMem);
-	CloseHandle(hSharedMem);
-
-	return INTELVIRTDISPLAYENABLER_SUCCESS;
-}
-
-/*******************************************************************************
- *
- * Description
- *
  * same_luid - Compares two LUIDs. A LUID is not a scalar, so both halves have
  * to be compared to identify a display adapter.
  *
@@ -391,7 +337,7 @@ int ApplyResolution(const disp_info *pdinfo)
 	}
 
 	bool mode_changed = false;
-	UINT updated_connector_mask = 0;
+	std::vector<disp_resolution_ack> applied_resolutions;
 	// GDI source paths already driven in this pass. In a clone topology several
 	// targets share one source, so two connectors can resolve to the same device
 	// name and the second mode set would silently overwrite the first.
@@ -399,7 +345,7 @@ int ApplyResolution(const disp_info *pdinfo)
 
 	// Walk the requests, not the paths. Each connector carries the display target
 	// identity the OS handed to the UMD at monitor arrival, so the owning path can
-	// be located exactly. Relying on the IDD paths being enumerated in the same
+	// be located exactly. Relying on the IDD paths being enumerated in connector
 	// order is only an assumption and would silently resize the wrong display.
 	for (unsigned int cur_screen = 0; cur_screen < MAX_SCAN_OUT; cur_screen++) {
 		if (pdinfo->pending[cur_screen] == 0) {
@@ -467,7 +413,7 @@ int ApplyResolution(const disp_info *pdinfo)
 			// Already running the requested mode, avoid a redundant mode set. The request
 			// is still acknowledged, the requested state is what is on screen.
 			if ((devmode.dmPelsWidth == width) && (devmode.dmPelsHeight == height)) {
-				updated_connector_mask |= (1u << cur_screen);
+				applied_resolutions.push_back({cur_screen, pdinfo->generation[cur_screen]});
 				applied_sources.push_back(sourceName.viewGdiDeviceName);
 				break;
 			}
@@ -489,10 +435,12 @@ int ApplyResolution(const disp_info *pdinfo)
 				break;
 			}
 
-			DBGPRINT("Applied resolution %dx%d on screen %d (%ws) adapter=%08X:%08X target=%d\n", width, height,
-					 cur_screen, sourceName.viewGdiDeviceName, (unsigned int)pdinfo->adapter_id[cur_screen].HighPart,
-					 (unsigned int)pdinfo->adapter_id[cur_screen].LowPart, pdinfo->target_id[cur_screen]);
-			updated_connector_mask |= (1u << cur_screen);
+			DBGPRINT("Applied resolution %dx%d on screen %d (%ws) adapter=%08X:%08X target=%d generation=%I64u\n",
+					 width, height, cur_screen, sourceName.viewGdiDeviceName,
+					 (unsigned int)pdinfo->adapter_id[cur_screen].HighPart,
+					 (unsigned int)pdinfo->adapter_id[cur_screen].LowPart, pdinfo->target_id[cur_screen],
+					 pdinfo->generation[cur_screen]);
+			applied_resolutions.push_back({cur_screen, pdinfo->generation[cur_screen]});
 			applied_sources.push_back(sourceName.viewGdiDeviceName);
 			mode_changed = true;
 			break;
@@ -514,16 +462,86 @@ int ApplyResolution(const disp_info *pdinfo)
 			ERR("ChangeDisplaySettingsEx commit failed\n");
 			// The commit failed, so nothing was applied. Leave every request pending so
 			// it is retried on the next event instead of being silently dropped.
-			updated_connector_mask = 0;
+			applied_resolutions.clear();
 			ret = INTELVIRTDISPLAYENABLER_FAILURE;
 		}
 	}
 
-	if (updated_connector_mask != 0) {
-		ClearPendingResolutions(updated_connector_mask);
+	if (!applied_resolutions.empty()) {
+		ClearPendingResolutions(applied_resolutions);
 	}
 
 	return ret;
+}
+
+/*******************************************************************************
+ *
+ * Description
+ *
+ * ClearPendingResolutions - Acknowledges the resize requests that have been
+ * applied by clearing their pending flag in the shared memory section. The
+ * generation is re-checked under the mutex, so a request that the UMD replaced
+ * while the mode set was in flight is left pending for the next pass instead of
+ * being acknowledged by mistake.
+ *
+ * Parameters
+ * applied_resolutions - connector index and generation of each applied request
+ *
+ * Return val
+ * int - 0 == SUCCESS, -1 = ERROR
+ *
+ ******************************************************************************/
+int ClearPendingResolutions(const std::vector<disp_resolution_ack> &applied_resolutions)
+{
+	HANDLE hSharedMem = OpenFileMapping(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, DISP_INFO);
+	if (hSharedMem == NULL) {
+		ERR("Failed to open shared memory section for write (%d)\n", GetLastError());
+		return INTELVIRTDISPLAYENABLER_FAILURE;
+	}
+
+	struct disp_info *pSharedMem =
+		(struct disp_info *)MapViewOfFile(hSharedMem, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, 0);
+	if (pSharedMem == NULL) {
+		ERR("Failed to map view of shared memory section for write (%d)\n", GetLastError());
+		CloseHandle(hSharedMem);
+		return INTELVIRTDISPLAYENABLER_FAILURE;
+	}
+
+	HANDLE hDispMutex = OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, DISP_INFO_MUTEX);
+	if (hDispMutex == NULL) {
+		ERR("Failed to open named mutex for shared memory (%d)\n", GetLastError());
+		UnmapViewOfFile(pSharedMem);
+		CloseHandle(hSharedMem);
+		return INTELVIRTDISPLAYENABLER_FAILURE;
+	}
+
+	WaitForSingleObject(hDispMutex, INFINITE);
+	for (const disp_resolution_ack &ack : applied_resolutions) {
+		if (ack.connector_index >= MAX_SCAN_OUT) {
+			continue;
+		}
+
+		// The UMD published a newer request while this one was being applied, so the
+		// applied mode is already stale. Leave it pending to be retried.
+		if (pSharedMem->generation[ack.connector_index] != ack.generation) {
+			DBGPRINT("Screen %d was superseded while applying (applied generation %I64u, "
+					 "current %I64u), leaving it pending\n",
+					 ack.connector_index, ack.generation, pSharedMem->generation[ack.connector_index]);
+			continue;
+		}
+
+		pSharedMem->pending[ack.connector_index] = 0;
+		pSharedMem->width[ack.connector_index] = 0;
+		pSharedMem->height[ack.connector_index] = 0;
+		pSharedMem->refresh_rate[ack.connector_index] = 0;
+	}
+	ReleaseMutex(hDispMutex);
+
+	CloseHandle(hDispMutex);
+	UnmapViewOfFile(pSharedMem);
+	CloseHandle(hSharedMem);
+
+	return INTELVIRTDISPLAYENABLER_SUCCESS;
 }
 
 /*******************************************************************************

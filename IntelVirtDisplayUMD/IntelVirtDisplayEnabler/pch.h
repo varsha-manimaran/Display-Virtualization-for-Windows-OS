@@ -54,8 +54,14 @@ struct disp_info
 	unsigned long long generation[MAX_SCAN_OUT];
 };
 
+// One acknowledgement for a resize request the enabler actually applied.
+struct disp_resolution_ack
+{
+	unsigned int connector_index;
+	unsigned long long generation;
+};
 int GetDisplayCount(disp_info *pdinfo);
 int ApplyResolution(const disp_info *pdinfo);
+int ClearPendingResolutions(const std::vector<disp_resolution_ack> &applied_resolutions);
 int IsSystemLocked();
-int ClearPendingResolutions(UINT updated_connector_mask);
 #endif // PCH_H
