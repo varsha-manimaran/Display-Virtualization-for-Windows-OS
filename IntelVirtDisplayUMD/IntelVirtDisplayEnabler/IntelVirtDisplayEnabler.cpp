@@ -109,7 +109,6 @@ int intelvirtdisplayenabler_init()
 		// Reset the flags before doing QDC
 		path_count = NULL, mode_count = NULL;
 		found_id_path = FALSE, found_non_id_path = FALSE;
-		UINT updated_connector_mask = 0;
 
 		/* Step 0: Get the size of buffers w.r.t active paths and modes, required for QueryDisplayConfig */
 		if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count) != ERROR_SUCCESS) {
@@ -128,7 +127,11 @@ int intelvirtdisplayenabler_init()
 			ERR("shared mem read failed");
 			goto end;
 		}
-		DBGPRINT("width = %d, height = %d, pending = %d\n", dinfo.width[0], dinfo.height[0], dinfo.pending[0]);
+
+		// Apply the resolution published by IntelVirtDisplayUMD on a resize. Updating the
+		// IDD mode list only makes the mode available, it does not make it active.
+		ApplyResolution(&dinfo);
+
 		/* Step 1: Retrieve information about all possible display paths for all display devices */
 		if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, path_list.data(), &mode_count, mode_list.data(),
 							   nullptr) != ERROR_SUCCESS) {
@@ -136,22 +139,6 @@ int intelvirtdisplayenabler_init()
 						   err, 255, NULL);
 			ERR("QueryDisplayConfig failed with %s. Exiting!!!\n", err);
 			continue;
-		}
-
-		/* Phase D: apply any pending QEMU-resize target resolutions to the indirect display
-		   path's source/target modes before evaluating topology below. This does not touch
-		   path.flags/enable state - only the mode geometry/timing for the already-active path. */
-		updated_connector_mask = ApplyTargetResolutions(&dinfo, path_list, mode_list);
-		if (updated_connector_mask != 0) {
-			if (SetDisplayConfig(path_count, path_list.data(), mode_count, mode_list.data(),
-								 SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG) != ERROR_SUCCESS) {
-				FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM, NULL, GetLastError(),
-							   MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), err, 255, NULL);
-				ERR("SetDisplayConfig (resolution apply) failed with %s; will retry on next DVE_EVENT\n", err);
-			} else {
-				DBGPRINT("Applied pending target resolution(s), mask = 0x%X\n", updated_connector_mask);
-				ClearPendingResolutions(updated_connector_mask);
-			}
 		}
 
 		for (auto &activepath_loopindex : path_list) {
@@ -244,16 +231,13 @@ int intelvirtdisplayenabler_init()
 
 int GetDisplayCount(disp_info *pdinfo)
 {
-	// opened with read/write access because the caller may later need
-	// to clear `pending` flags in the same shared-memory section.
-	HANDLE hSharedMem = OpenFileMapping(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, DISP_INFO);
+	HANDLE hSharedMem = OpenFileMapping(FILE_MAP_READ, FALSE, DISP_INFO);
 	if (hSharedMem == NULL) {
 		ERR("Failed to open shared memory section (%d)\n", GetLastError());
 		return INTELVIRTDISPLAYENABLER_FAILURE;
 	}
 
-	struct disp_info *pSharedMem =
-		(struct disp_info *)MapViewOfFile(hSharedMem, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, 0);
+	struct disp_info *pSharedMem = (struct disp_info *)MapViewOfFile(hSharedMem, FILE_MAP_READ, 0, 0, 0);
 	if (pSharedMem == NULL) {
 		ERR("Failed to map view of shared memory section (%d)\n", GetLastError());
 		CloseHandle(hSharedMem);
@@ -339,75 +323,207 @@ int ClearPendingResolutions(UINT updated_connector_mask)
  *
  * Description
  *
- * ApplyTargetResolutions - Scans path_list for the indirect
- * (IDD) display path(s) and, for each connector with a pending target
- * resolution in pdinfo, overwrites the corresponding source and target mode
- * entries in mode_list with the new width/height/timing values.
- *
- * NOTE: for the initial single-monitor implementation, connector_index is
- * assumed to be 0 and is matched to the first DISPLAYCONFIG_OUTPUT_TECHNOLOGY_
- * INDIRECT_WIRED path found. Multi-monitor support requires passing a stable
- * identity (adapter LUID + target id) through shared memory instead.
+ * same_luid - Compares two LUIDs. A LUID is not a scalar, so both halves have
+ * to be compared to identify a display adapter.
  *
  * Parameters
- * pdinfo    -- shared-memory snapshot containing pending target resolutions
- * path_list -- active display paths from QueryDisplayConfig (may be modified)
- * mode_list -- active display modes from QueryDisplayConfig (may be modified)
+ * left, right - the LUIDs to compare
  *
  * Return val
- * UINT - bitmask of connector indices that were actually modified
+ * bool - true when both LUIDs are identical
  *
  ******************************************************************************/
-UINT ApplyTargetResolutions(const disp_info *pdinfo, std::vector<DISPLAYCONFIG_PATH_INFO> &path_list,
-							std::vector<DISPLAYCONFIG_MODE_INFO> &mode_list)
+static bool same_luid(const LUID &left, const LUID &right)
 {
-	UINT updated_connector_mask = 0;
-	const UINT connector_index = 0; // Single-monitor assumption; see note above.
+	return (left.LowPart == right.LowPart) && (left.HighPart == right.HighPart);
+}
 
-    if (!pdinfo->pending[connector_index]) {
-        return updated_connector_mask;
-    }
+/*******************************************************************************
+ *
+ * Description
+ *
+ * ApplyResolution - Applies the per screen resolution published by
+ * IntelVirtDisplayUMD after a resize. IddCxMonitorUpdateModes only refreshes the
+ * mode list reported by the monitor, the OS keeps running the mode it already
+ * selected, so the new resolution has to be committed from user mode here.
+ *
+ * Parameters
+ * pdinfo - pointer to the disp_info read from the shared memory section
+ *
+ * Return val
+ * int - 0 == SUCCESS, -1 = ERROR
+ *
+ ******************************************************************************/
+int ApplyResolution(const disp_info *pdinfo)
+{
+	unsigned int path_count = 0, mode_count = 0;
+	int ret = INTELVIRTDISPLAYENABLER_SUCCESS;
 
-	for (auto &path : path_list) {
-		DISPLAYCONFIG_TARGET_BASE_TYPE baseType = {};
-		baseType.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_BASE_TYPE;
-		baseType.header.size = sizeof(baseType);
-		baseType.header.adapterId = path.sourceInfo.adapterId;
-		baseType.header.id = path.targetInfo.id;
-
-		if (DisplayConfigGetDeviceInfo(&baseType.header) != ERROR_SUCCESS) {
-			continue;
-		}
-
-		if (baseType.baseOutputTechnology != DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED) {
-			continue;
-		}
-
-		const UINT32 width = pdinfo->width[connector_index];
-        const UINT32 height = pdinfo->height[connector_index];
-        const DWORD refresh_rate = pdinfo->refresh_rate[connector_index];
-
-		DISPLAYCONFIG_MODE_INFO &source_mode = mode_list[path.sourceInfo.modeInfoIdx];
-		source_mode.sourceMode.width = width;
-		source_mode.sourceMode.height = height;
-
-		DISPLAYCONFIG_MODE_INFO &target_mode = mode_list[path.targetInfo.modeInfoIdx];
-		target_mode.targetMode.targetVideoSignalInfo.activeSize.cx = width;
-		target_mode.targetMode.targetVideoSignalInfo.activeSize.cy = height;
-		target_mode.targetMode.targetVideoSignalInfo.totalSize.cx = width;
-		target_mode.targetMode.targetVideoSignalInfo.totalSize.cy = height;
-		target_mode.targetMode.targetVideoSignalInfo.vSyncFreq.Numerator = refresh_rate;
-		target_mode.targetMode.targetVideoSignalInfo.vSyncFreq.Denominator = 1;
-		target_mode.targetMode.targetVideoSignalInfo.hSyncFreq.Numerator = refresh_rate * height;
-		target_mode.targetMode.targetVideoSignalInfo.hSyncFreq.Denominator = 1;
-		target_mode.targetMode.targetVideoSignalInfo.pixelRate = (UINT64)width * height * refresh_rate;
-
-		DBGPRINT("ApplyTargetResolutions: connector %u -> %ux%u@%u\n", connector_index, width, height, refresh_rate);
-		updated_connector_mask |= (1u << connector_index);
-		break; // Single-monitor: stop after the first indirect path.
+	if (pdinfo == NULL) {
+		return INTELVIRTDISPLAYENABLER_FAILURE;
 	}
 
-	return updated_connector_mask;
+	// Nothing was published, so there is no resize to apply.
+	bool resize_pending = false;
+	for (int screen = 0; screen < MAX_SCAN_OUT; screen++) {
+		if (pdinfo->pending[screen] && pdinfo->identity_valid[screen] && (pdinfo->width[screen] != 0) &&
+			(pdinfo->height[screen] != 0)) {
+			resize_pending = true;
+			break;
+		}
+	}
+	if (!resize_pending) {
+		return INTELVIRTDISPLAYENABLER_SUCCESS;
+	}
+
+	if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count) != ERROR_SUCCESS) {
+		ERR("GetDisplayConfigBufferSizes failed in ApplyResolution (%d)\n", GetLastError());
+		return INTELVIRTDISPLAYENABLER_FAILURE;
+	}
+
+	std::vector<DISPLAYCONFIG_PATH_INFO> path_list(path_count);
+	std::vector<DISPLAYCONFIG_MODE_INFO> mode_list(mode_count);
+
+	if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, path_list.data(), &mode_count, mode_list.data(),
+						   nullptr) != ERROR_SUCCESS) {
+		ERR("QueryDisplayConfig failed in ApplyResolution (%d)\n", GetLastError());
+		return INTELVIRTDISPLAYENABLER_FAILURE;
+	}
+
+	bool mode_changed = false;
+	UINT updated_connector_mask = 0;
+	// GDI source paths already driven in this pass. In a clone topology several
+	// targets share one source, so two connectors can resolve to the same device
+	// name and the second mode set would silently overwrite the first.
+	std::vector<std::wstring> applied_sources;
+
+	// Walk the requests, not the paths. Each connector carries the display target
+	// identity the OS handed to the UMD at monitor arrival, so the owning path can
+	// be located exactly. Relying on the IDD paths being enumerated in the same
+	// order is only an assumption and would silently resize the wrong display.
+	for (unsigned int cur_screen = 0; cur_screen < MAX_SCAN_OUT; cur_screen++) {
+		if (pdinfo->pending[cur_screen] == 0) {
+			continue;
+		}
+
+		unsigned int width = pdinfo->width[cur_screen];
+		unsigned int height = pdinfo->height[cur_screen];
+		unsigned int refresh_rate = pdinfo->refresh_rate[cur_screen];
+		if ((width == 0) || (height == 0)) {
+			continue;
+		}
+
+		if (pdinfo->identity_valid[cur_screen] == 0) {
+			ERR("No display identity for screen %d, leaving the request pending\n", cur_screen);
+			ret = INTELVIRTDISPLAYENABLER_FAILURE;
+			continue;
+		}
+
+		bool matched = false;
+		for (auto &path : path_list) {
+			if (!same_luid(path.targetInfo.adapterId, pdinfo->adapter_id[cur_screen]) ||
+				(path.targetInfo.id != pdinfo->target_id[cur_screen])) {
+				continue;
+			}
+			matched = true;
+
+			// Resolve the GDI device name for this path, ChangeDisplaySettingsEx works on it.
+			DISPLAYCONFIG_SOURCE_DEVICE_NAME sourceName = {};
+			sourceName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+			sourceName.header.size = sizeof(sourceName);
+			sourceName.header.adapterId = path.sourceInfo.adapterId;
+			sourceName.header.id = path.sourceInfo.id;
+			if (DisplayConfigGetDeviceInfo(&sourceName.header) != ERROR_SUCCESS) {
+				ERR("Failed to get source name for screen %d\n", cur_screen);
+				ret = INTELVIRTDISPLAYENABLER_FAILURE;
+				break;
+			}
+
+			// Another connector is already driving this source, so applying here would
+			// overwrite that mode. Leave the request pending rather than clobber it.
+			bool shared_source = false;
+			for (const std::wstring &applied : applied_sources) {
+				if (applied.compare(sourceName.viewGdiDeviceName) == 0) {
+					shared_source = true;
+					break;
+				}
+			}
+			if (shared_source) {
+				ERR("Screen %d shares source %ws with another pending request; "
+					"independent clone resizing is not supported\n",
+					cur_screen, sourceName.viewGdiDeviceName);
+				ret = INTELVIRTDISPLAYENABLER_FAILURE;
+				break;
+			}
+
+			DEVMODE devmode = {0};
+			devmode.dmSize = sizeof(devmode);
+			if (!EnumDisplaySettings(sourceName.viewGdiDeviceName, ENUM_CURRENT_SETTINGS, &devmode)) {
+				ERR("EnumDisplaySettings failed for %ws (%d)\n", sourceName.viewGdiDeviceName, GetLastError());
+				ret = INTELVIRTDISPLAYENABLER_FAILURE;
+				break;
+			}
+
+			// Already running the requested mode, avoid a redundant mode set. The request
+			// is still acknowledged, the requested state is what is on screen.
+			if ((devmode.dmPelsWidth == width) && (devmode.dmPelsHeight == height)) {
+				updated_connector_mask |= (1u << cur_screen);
+				applied_sources.push_back(sourceName.viewGdiDeviceName);
+				break;
+			}
+
+			devmode.dmPelsWidth = width;
+			devmode.dmPelsHeight = height;
+			devmode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+			if (refresh_rate != 0) {
+				devmode.dmDisplayFrequency = refresh_rate;
+				devmode.dmFields |= DM_DISPLAYFREQUENCY;
+			}
+
+			LONG status = ChangeDisplaySettingsEx(sourceName.viewGdiDeviceName, &devmode, NULL,
+												  CDS_UPDATEREGISTRY | CDS_NORESET, NULL);
+			if (status != DISP_CHANGE_SUCCESSFUL) {
+				ERR("ChangeDisplaySettingsEx failed for screen %d (%ws) with %d\n", cur_screen,
+					sourceName.viewGdiDeviceName, status);
+				ret = INTELVIRTDISPLAYENABLER_FAILURE;
+				break;
+			}
+
+			DBGPRINT("Applied resolution %dx%d on screen %d (%ws) adapter=%08X:%08X target=%d\n", width, height,
+					 cur_screen, sourceName.viewGdiDeviceName, (unsigned int)pdinfo->adapter_id[cur_screen].HighPart,
+					 (unsigned int)pdinfo->adapter_id[cur_screen].LowPart, pdinfo->target_id[cur_screen]);
+			updated_connector_mask |= (1u << cur_screen);
+			applied_sources.push_back(sourceName.viewGdiDeviceName);
+			mode_changed = true;
+			break;
+		}
+
+		if (!matched) {
+			// The display is not in the active path list, so the request cannot be applied
+			// yet. Leave it pending instead of guessing at another path.
+			ERR("No active display path matched screen %d adapter=%08X:%08X target=%d\n", cur_screen,
+				(unsigned int)pdinfo->adapter_id[cur_screen].HighPart,
+				(unsigned int)pdinfo->adapter_id[cur_screen].LowPart, pdinfo->target_id[cur_screen]);
+			ret = INTELVIRTDISPLAYENABLER_FAILURE;
+		}
+	}
+
+	// Commit all the cached changes in one go.
+	if (mode_changed) {
+		if (ChangeDisplaySettingsEx(NULL, NULL, NULL, 0, NULL) != DISP_CHANGE_SUCCESSFUL) {
+			ERR("ChangeDisplaySettingsEx commit failed\n");
+			// The commit failed, so nothing was applied. Leave every request pending so
+			// it is retried on the next event instead of being silently dropped.
+			updated_connector_mask = 0;
+			ret = INTELVIRTDISPLAYENABLER_FAILURE;
+		}
+	}
+
+	if (updated_connector_mask != 0) {
+		ClearPendingResolutions(updated_connector_mask);
+	}
+
+	return ret;
 }
 
 /*******************************************************************************

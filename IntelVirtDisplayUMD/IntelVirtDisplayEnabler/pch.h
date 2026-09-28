@@ -10,6 +10,7 @@
 // add headers that you want to pre-compile here
 #include "framework.h"
 #include <vector>
+#include <string>
 
 /* INTELVIRTDISPLAYENABLER Error Codes */
 #define INTELVIRTDISPLAYENABLER_SUCCESS 0
@@ -54,8 +55,7 @@ struct disp_info
 };
 
 int GetDisplayCount(disp_info *pdinfo);
+int ApplyResolution(const disp_info *pdinfo);
 int IsSystemLocked();
-UINT ApplyTargetResolutions(const disp_info *pdinfo, std::vector<DISPLAYCONFIG_PATH_INFO> &path_list,
-							std::vector<DISPLAYCONFIG_MODE_INFO> &mode_list);
 int ClearPendingResolutions(UINT updated_connector_mask);
 #endif // PCH_H
