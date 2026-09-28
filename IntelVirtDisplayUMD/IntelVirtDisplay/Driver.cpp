@@ -134,103 +134,44 @@ static IDDCX_TARGET_MODE CreateIddCxTargetMode(DWORD Width, DWORD Height, DWORD 
  *
  * Description
  *
- * PublishPendingResolution - Writes the connected monitor's
- * currently preferred mode into the DISP_INFO shared-memory section and marks
- * it pending, so IntelVirtDisplayEnabler can apply it as the active Windows
- * resolution via SetDisplayConfig. Must be called only after
- * UpdateConnectedMonitorModes() has already succeeded for this connector.
+ * update_monitor_modes - Refreshes the target mode list on an already connected
+ * monitor. This is used for resize, where the mode list changes but the monitor
+ * itself is unchanged, so the new resolution appears in display settings without
+ * a monitor departure/arrival cycle.
  *
  * Parameters
- * pSharedMem  -- pointer to the mapped DISP_INFO shared-memory section
- * hDispMutex  -- named mutex protecting pSharedMem
- * connector_index -- connector whose resolution changed
- * updated_monitor -- cached monitor info with the new mode list/preferred idx
+ * MonitorObject - IDDCX monitor object that is currently connected
+ * monitor - pointer to the IndirectSampleMonitor holding the new mode list
  *
  * Return val
- * void
+ * int - 0 == SUCCESS, -1 = ERROR
  *
  ******************************************************************************/
-static void PublishPendingResolution(struct disp_info *pSharedMem, HANDLE hDispMutex, UINT connector_index,
-									 const IndirectSampleMonitor &updated_monitor)
+static int update_monitor_modes(IDDCX_MONITOR MonitorObject, const IndirectSampleMonitor *monitor)
 {
-	TRACING();
-
-	if (pSharedMem == NULL || hDispMutex == NULL) {
-		ERR("Shared memory or mutex not available; skipping resolution publish for connector %u\n", connector_index);
-		return;
+	if ((MonitorObject == NULL) || (monitor == NULL) || (monitor->modes_count == 0)) {
+		return INTELVIRTDISPLAYUMD_FAILURE;
 	}
 
-	if (connector_index >= MAX_SCAN_OUT) {
-		ERR("Invalid connector index %u for shared memory publish\n", connector_index);
-		return;
+	vector<IDDCX_TARGET_MODE> TargetModes;
+	for (DWORD ModeIndex = 0; ModeIndex < monitor->modes_count; ModeIndex++) {
+		TargetModes.push_back(CreateIddCxTargetMode(monitor->pModeList[ModeIndex].Width,
+													monitor->pModeList[ModeIndex].Height,
+													monitor->pModeList[ModeIndex].VSync));
 	}
 
-	if (updated_monitor.ulPreferredModeIdx >= updated_monitor.modes_count) {
-		ERR("Invalid preferred mode index %u (count = %u) for connector %u\n", updated_monitor.ulPreferredModeIdx,
-			updated_monitor.modes_count, connector_index);
-		return;
+	IDARG_IN_UPDATEMODES UpdateModes = {};
+	UpdateModes.Reason = IDDCX_UPDATE_REASON_OTHER;
+	UpdateModes.TargetModeCount = (UINT)TargetModes.size();
+	UpdateModes.pTargetModes = TargetModes.data();
+
+	NTSTATUS Status = IddCxMonitorUpdateModes(MonitorObject, &UpdateModes);
+	if (!NT_SUCCESS(Status)) {
+		ERR("IddCxMonitorUpdateModes failed with error 0x%X\n", Status);
+		return INTELVIRTDISPLAYUMD_FAILURE;
 	}
 
-	const IndirectSampleMonitor::SampleMonitorMode &preferred_mode =
-		updated_monitor.pModeList[updated_monitor.ulPreferredModeIdx];
-
-	WaitForSingleObject(hDispMutex, INFINITE);
-	pSharedMem->width[connector_index] = preferred_mode.Width;
-	pSharedMem->height[connector_index] = preferred_mode.Height;
-	pSharedMem->refresh_rate[connector_index] = preferred_mode.VSync;
-	pSharedMem->pending[connector_index] = TRUE;
-	ReleaseMutex(hDispMutex);
-
-	DBGPRINT("Published pending resolution for connector %u: %ux%u@%u\n", connector_index, preferred_mode.Width,
-			 preferred_mode.Height, preferred_mode.VSync);
-}
-
-static NTSTATUS UpdateConnectedMonitorModes(UINT connector_index, const IndirectSampleMonitor &updated_monitor)
-{
-	TRACING();
-
-	if (connector_index >= intelvirtdisplay_monitor_count) {
-		ERR("Invalid connector index %u\n", connector_index);
-		return STATUS_INVALID_PARAMETER;
-	}
-
-	IDDCX_MONITOR monitor_object = g_monitorobject_list[connector_index];
-	if (monitor_object == NULL) {
-		ERR("No monitor object exists for connector %u\n", connector_index);
-		return STATUS_INVALID_DEVICE_STATE;
-	}
-
-	if (updated_monitor.modes_count == 0 || updated_monitor.modes_count > IndirectSampleMonitor::szModeList) {
-		ERR("Invalid mode count %u for connector %u\n", updated_monitor.modes_count, connector_index);
-		return STATUS_INVALID_PARAMETER;
-	}
-
-	vector<IDDCX_TARGET_MODE> target_modes;
-	target_modes.reserve(updated_monitor.modes_count);
-
-	for (DWORD mode_index = 0; mode_index < updated_monitor.modes_count; mode_index++) {
-		const IndirectSampleMonitor::SampleMonitorMode &mode = updated_monitor.pModeList[mode_index];
-		target_modes.push_back(CreateIddCxTargetMode(mode.Width, mode.Height, mode.VSync));
-	}
-
-	IDARG_IN_UPDATEMODES update_modes = {};
-	update_modes.Reason = IDDCX_UPDATE_REASON_OTHER;
-	update_modes.TargetModeCount = (UINT)target_modes.size();
-	update_modes.pTargetModes = target_modes.data();
-
-	NTSTATUS status = IddCxMonitorUpdateModes(monitor_object, &update_modes);
-	if (!NT_SUCCESS(status)) {
-		ERR("IddCxMonitorUpdateModes failed for connector %u: 0x%X\n", connector_index, status);
-		return status;
-	}
-
-	IndirectSampleMonitor &cached_monitor = g_monitors[connector_index];
-	memcpy_s(cached_monitor.pModeList, sizeof(cached_monitor.pModeList), updated_monitor.pModeList,
-			 sizeof(updated_monitor.pModeList));
-	cached_monitor.modes_count = updated_monitor.modes_count;
-	cached_monitor.ulPreferredModeIdx = updated_monitor.ulPreferredModeIdx;
-
-	return STATUS_SUCCESS;
+	return INTELVIRTDISPLAYUMD_SUCCESS;
 }
 
 #pragma endregion
@@ -2043,12 +1984,6 @@ int hpd_event_create(IDDCX_ADAPTER AdapterObject)
 
 	pDeviceContextWrapper->pContext->FinishInit(PRIMARY_IDD_INDEX);
 
-	// Synchronize the comparison cache with the monitor created above so the HPD loop
-	// does not mistake the already-connected primary monitor for a new arrival.
-	minfo[PRIMARY_IDD_INDEX].status = TRUE;
-	memcpy_s(minfo[PRIMARY_IDD_INDEX].pEdidBlock, minfo->szEdidBlock, g_monitors[PRIMARY_IDD_INDEX].pEdidBlock,
-			 minfo->szEdidBlock);
-
 	// Default IDD monitor will be enabled at this time. so setting disp_count to 1.
 	WaitForSingleObject(hDispMutex, INFINITE);
 	pSharedMem->disp_count = 1;
@@ -2069,7 +2004,6 @@ int hpd_event_create(IDDCX_ADAPTER AdapterObject)
 		if (waitstatus == WAIT_OBJECT_0) {
 			if (d_edid) {
 				DBGPRINT("call depature for Primary Index");
-				minfo[PRIMARY_IDD_INDEX].status = FALSE;
 				IddCxMonitorDeparture(g_monitorobject_list[PRIMARY_IDD_INDEX]);
 				g_monitorobject_list[PRIMARY_IDD_INDEX] = NULL;
 				g_monitor_identity[PRIMARY_IDD_INDEX].valid = FALSE;
@@ -2119,24 +2053,31 @@ int hpd_event_create(IDDCX_ADAPTER AdapterObject)
 					if (memcmp(minfo[count].pEdidBlock, g_monitors[count].pEdidBlock, minfo->szEdidBlock) != 0) {
 						DBGPRINT("EDID changed for display = %d\n", count);
 
-						NTSTATUS update_status = UpdateConnectedMonitorModes((UINT)count, g_monitors[count]);
+						if (update_monitor_modes(g_monitorobject_list[count], &g_monitors[count]) ==
+							INTELVIRTDISPLAYUMD_SUCCESS) {
+							DBGPRINT("modes updated for DISPLAY = %d without departure\n", count);
 
-						if (NT_SUCCESS(update_status)) {
-							// Reset the edid block and copy the new edid block only after the in-place
-							// mode update has succeeded, so a failed update retries on the next HPD event.
+							// Reset the edid block and copy the new edid block only after the mode
+							// update succeeded, so a failed update is retried on the next HPD event
+							// instead of being lost because the cached EDID already matches.
 							memset(minfo[count].pEdidBlock, 0, minfo[count].szEdidBlock);
 							memcpy_s(minfo[count].pEdidBlock, minfo->szEdidBlock, g_monitors[count].pEdidBlock,
 									 minfo->szEdidBlock);
 
-							// Phase D: hand off the new preferred resolution to the Enabler so it can
-							// become the active Windows mode via SetDisplayConfig.
-							PublishPendingResolution(pSharedMem, hDispMutex, (UINT)count, g_monitors[count]);
-
+							// Publish the preferred mode so the enabler can apply it, updating the
+							// mode list alone does not change the resolution that is currently active.
+							DWORD preferred = g_monitors[count].ulPreferredModeIdx;
+							if (preferred < g_monitors[count].modes_count) {
+								dinfo.width[count] = g_monitors[count].pModeList[preferred].Width;
+								dinfo.height[count] = g_monitors[count].pModeList[preferred].Height;
+								dinfo.refresh_rate[count] = g_monitors[count].pModeList[preferred].VSync;
+								dinfo.pending[count] = 1;
+								DBGPRINT("resize requested for DISPLAY = %d, %dx%d@%d\n", count, dinfo.width[count],
+										 dinfo.height[count], dinfo.refresh_rate[count]);
+							}
 							do_set_event = TRUE;
 						} else {
-							ERR("UpdateConnectedMonitorModes failed for DISPLAY = %d: 0x%X; retaining cached EDID and "
-								"retrying on the next HPD event\n",
-								count, update_status);
+							ERR("update modes failed for DISPLAY = %d, retaining cached EDID for retry\n", count);
 						}
 					} else {
 						DBGPRINT("No changes in DISPLAY = %d\n", count);
@@ -2150,12 +2091,36 @@ int hpd_event_create(IDDCX_ADAPTER AdapterObject)
 				DBGPRINT("disp_count = %d", dinfo.disp_count);
 				WaitForSingleObject(hDispMutex, INFINITE);
 				pSharedMem->disp_count = dinfo.disp_count;
-				// Publish the display target identity every time, the enabler needs it to
-				// match the connector onto the owning display path.
 				for (count = 0; count < MAX_SCAN_OUT; count++) {
+					pSharedMem->screen_present[count] = (g_monitorobject_list[count] != NULL) ? 1 : 0;
+					// A departed screen cannot have its request applied any more, so drop it
+					// and bump the generation so a late acknowledgement is rejected.
+					if (pSharedMem->screen_present[count] == 0) {
+						if (pSharedMem->pending[count]) {
+							pSharedMem->pending[count] = 0;
+							pSharedMem->width[count] = 0;
+							pSharedMem->height[count] = 0;
+							pSharedMem->refresh_rate[count] = 0;
+							pSharedMem->generation[count]++;
+						}
+					}
+					// Publish the display target identity every time, the enabler needs it to
+					// match the connector onto the owning display path.
 					pSharedMem->adapter_id[count] = g_monitor_identity[count].adapter_id;
 					pSharedMem->target_id[count] = g_monitor_identity[count].target_id;
 					pSharedMem->identity_valid[count] = g_monitor_identity[count].valid ? 1 : 0;
+					// Only overwrite a request that is still waiting to be applied, an
+					// entry the enabler has already acknowledged must not be resurrected.
+					if (dinfo.pending[count]) {
+						pSharedMem->width[count] = dinfo.width[count];
+						pSharedMem->height[count] = dinfo.height[count];
+						pSharedMem->refresh_rate[count] = dinfo.refresh_rate[count];
+						pSharedMem->pending[count] = 1;
+						// A new request supersedes whatever was there, so give it a fresh
+						// generation. An enabler still applying the previous request will
+						// then fail to acknowledge and this one stays pending.
+						pSharedMem->generation[count]++;
+					}
 				}
 				ReleaseMutex(hDispMutex);
 				status = SetEvent(dve_event);
@@ -2164,6 +2129,9 @@ int hpd_event_create(IDDCX_ADAPTER AdapterObject)
 				}
 			}
 			do_set_event = FALSE;
+			// The published request stays in shared memory until the enabler clears the
+			// pending flag, so only the local staging copy is reset here.
+			memset(dinfo.pending, 0, sizeof(dinfo.pending));
 
 		} else if (waitstatus == WAIT_OBJECT_0 + 1) {
 			DBGPRINT("UMD is entering D3 state so kill the HPD thread");
