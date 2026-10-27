@@ -1045,7 +1045,10 @@ NTSTATUS VioGpuAdapterLite::GetModeList(DXGK_DISPLAY_INFORMATION *pDispInfo)
 			DBGPRINT("modes[%d] x_res = %d, y_res = %d\n", CurrentMode, tmpModeInfo->XResolution,
 					 tmpModeInfo->YResolution);
 
-			if (tmpModeInfo->XResolution >= pDispInfo->Width && tmpModeInfo->YResolution >= pDispInfo->Height) {
+			// Accept every mode down to the scanout minimum. The UMD advertises the
+			// same EDID list to Windows, so filtering against the boot DisplayInfo
+			// (1024x768) here would make SetCurrentModeExt reject modes the OS offers.
+			if (tmpModeInfo->XResolution >= MIN_WIDTH_SIZE && tmpModeInfo->YResolution >= MIN_HEIGHT_SIZE) {
 				m_screen[i].m_ModeNumbers[SuitableModeCount] = SuitableModeCount;
 				m_screen[i].SetVideoModeInfo(SuitableModeCount, tmpModeInfo);
 				if (tmpModeInfo->XResolution == NOM_WIDTH_SIZE && tmpModeInfo->YResolution == NOM_HEIGHT_SIZE) {
