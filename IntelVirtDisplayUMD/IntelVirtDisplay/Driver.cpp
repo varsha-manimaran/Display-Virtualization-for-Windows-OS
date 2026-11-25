@@ -149,12 +149,16 @@ static IDDCX_TARGET_MODE CreateIddCxTargetMode(DWORD Width, DWORD Height, DWORD 
  * int - 0 == SUCCESS, -1 = ERROR
  *
  ******************************************************************************/
-static int update_monitor_modes(IDDCX_MONITOR MonitorObject, const IndirectSampleMonitor *monitor)
+static int update_monitor_modes(IDDCX_MONITOR MonitorObject, const IndirectSampleMonitor *monitor, int connector_index)
 {
+	UNREFERENCED_PARAMETER(connector_index);
 	if ((MonitorObject == NULL) || (monitor == NULL) || (monitor->modes_count == 0)) {
 		return INTELVIRTDISPLAYUMD_FAILURE;
 	}
 
+	LARGE_INTEGER update_start, api_start, update_end, timing_frequency;
+	QueryPerformanceFrequency(&timing_frequency);
+	QueryPerformanceCounter(&update_start);
 	vector<IDDCX_TARGET_MODE> TargetModes;
 	for (DWORD ModeIndex = 0; ModeIndex < monitor->modes_count; ModeIndex++) {
 		TargetModes.push_back(CreateIddCxTargetMode(monitor->pModeList[ModeIndex].Width,
@@ -167,7 +171,15 @@ static int update_monitor_modes(IDDCX_MONITOR MonitorObject, const IndirectSampl
 	UpdateModes.TargetModeCount = (UINT)TargetModes.size();
 	UpdateModes.pTargetModes = TargetModes.data();
 
+	QueryPerformanceCounter(&api_start);
 	NTSTATUS Status = IddCxMonitorUpdateModes(MonitorObject, &UpdateModes);
+	QueryPerformanceCounter(&update_end);
+	DBGPRINT("ResizeTiming mode_update screen=%d modes=%u preferred_idx=%lu status=0x%X "
+			 "elapsed_us=%I64d api_us=%I64d start_qpc=%I64d end_qpc=%I64d frequency=%I64d\n",
+			 connector_index, UpdateModes.TargetModeCount, monitor->ulPreferredModeIdx, Status,
+			 (update_end.QuadPart - update_start.QuadPart) * 1000000 / timing_frequency.QuadPart,
+			 (update_end.QuadPart - api_start.QuadPart) * 1000000 / timing_frequency.QuadPart,
+			 update_start.QuadPart, update_end.QuadPart, timing_frequency.QuadPart);
 	if (!NT_SUCCESS(Status)) {
 		ERR("IddCxMonitorUpdateModes failed with error 0x%X\n", Status);
 		return INTELVIRTDISPLAYUMD_FAILURE;
@@ -2117,7 +2129,7 @@ int hpd_event_create(IDDCX_ADAPTER AdapterObject)
 					if (memcmp(minfo[count].pEdidBlock, g_monitors[count].pEdidBlock, minfo->szEdidBlock) != 0) {
 						DBGPRINT("EDID changed for display = %d\n", count);
 
-						if (update_monitor_modes(g_monitorobject_list[count], &g_monitors[count]) ==
+						if (update_monitor_modes(g_monitorobject_list[count], &g_monitors[count], count) ==
 							INTELVIRTDISPLAYUMD_SUCCESS) {
 							DBGPRINT("modes updated for DISPLAY = %d without departure\n", count);
 
@@ -2191,12 +2203,23 @@ int hpd_event_create(IDDCX_ADAPTER AdapterObject)
 						// generation. An enabler still applying the previous request will
 						// then fail to acknowledge and this one stays pending.
 						pSharedMem->generation[count]++;
+						dinfo.generation[count] = pSharedMem->generation[count];
 					}
 				}
 				ReleaseMutex(hDispMutex);
+				LARGE_INTEGER publish_time;
+				QueryPerformanceCounter(&publish_time);
 				status = SetEvent(dve_event);
 				if (status == NULL) {
 					ERR("Set dve-event failed during Display Arrival/departure with error [%d]\n ", GetLastError());
+				}
+				for (count = 0; count < MAX_SCAN_OUT; count++) {
+					if (dinfo.pending[count]) {
+						DBGPRINT("ResizeTiming publish screen=%d generation=%I64u mode=%ux%u@%u "
+								 "signaled=%d qpc=%I64d\n",
+								 count, dinfo.generation[count], dinfo.width[count], dinfo.height[count],
+								 dinfo.refresh_rate[count], status, publish_time.QuadPart);
+					}
 				}
 			}
 			do_set_event = FALSE;

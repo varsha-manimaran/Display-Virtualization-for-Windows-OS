@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sddl.h>
+#include <wtsapi32.h>
 #include "Trace_override.h"
 
 int intelvirtdisplayenabler_init()
@@ -100,9 +101,22 @@ int intelvirtdisplayenabler_init()
 		}
 	}
 
+	LARGE_INTEGER timing_frequency;
+	QueryPerformanceFrequency(&timing_frequency);
+	int previous_lock_state = -2;
 	while (1) {
-		if (IsSystemLocked()) {
-			DBGPRINT("System is in locked state, so wait untill system gets unlocked");
+		LARGE_INTEGER lock_start, lock_end;
+		QueryPerformanceCounter(&lock_start);
+		int lock_state = IsSystemLocked();
+		QueryPerformanceCounter(&lock_end);
+		if (lock_state != previous_lock_state || lock_state == 0) {
+			DBGPRINT("ResizeTiming lock_check state=%d elapsed_us=%I64d end_qpc=%I64d frequency=%I64d\n",
+					 lock_state, (lock_end.QuadPart - lock_start.QuadPart) * 1000000 / timing_frequency.QuadPart,
+					 lock_end.QuadPart, timing_frequency.QuadPart);
+		}
+		previous_lock_state = lock_state;
+		if (lock_state != 0) {
+			Sleep(250);
 			continue;
 		}
 
@@ -130,7 +144,21 @@ int intelvirtdisplayenabler_init()
 
 		// Apply the resolution published by IntelVirtDisplayUMD on a resize. Updating the
 		// IDD mode list only makes the mode available, it does not make it active.
-		ApplyResolution(&dinfo);
+		LARGE_INTEGER apply_start, apply_end;
+		int apply_status;
+		QueryPerformanceCounter(&apply_start);
+		apply_status = ApplyResolution(&dinfo);
+		QueryPerformanceCounter(&apply_end);
+		for (unsigned int screen = 0; screen < MAX_SCAN_OUT; screen++) {
+			if (dinfo.pending[screen]) {
+				DBGPRINT("ResizeTiming apply screen=%u generation=%I64u mode=%ux%u@%u status=%d "
+						 "elapsed_us=%I64d start_qpc=%I64d end_qpc=%I64d frequency=%I64d\n",
+						 screen, dinfo.generation[screen], dinfo.width[screen], dinfo.height[screen],
+						 dinfo.refresh_rate[screen], apply_status,
+						 (apply_end.QuadPart - apply_start.QuadPart) * 1000000 / timing_frequency.QuadPart,
+						 apply_start.QuadPart, apply_end.QuadPart, timing_frequency.QuadPart);
+			}
+		}
 
 		/* Step 1: Retrieve information about all possible display paths for all display devices */
 		if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, path_list.data(), &mode_count, mode_list.data(),
@@ -435,7 +463,7 @@ int ApplyResolution(const disp_info *pdinfo)
 				break;
 			}
 
-			DBGPRINT("Applied resolution %dx%d on screen %d (%ws) adapter=%08X:%08X target=%d generation=%I64u\n",
+			DBGPRINT("Staged resolution %dx%d on screen %d (%ws) adapter=%08X:%08X target=%d generation=%I64u\n",
 					 width, height, cur_screen, sourceName.viewGdiDeviceName,
 					 (unsigned int)pdinfo->adapter_id[cur_screen].HighPart,
 					 (unsigned int)pdinfo->adapter_id[cur_screen].LowPart, pdinfo->target_id[cur_screen],
@@ -458,7 +486,15 @@ int ApplyResolution(const disp_info *pdinfo)
 
 	// Commit all the cached changes in one go.
 	if (mode_changed) {
-		if (ChangeDisplaySettingsEx(NULL, NULL, NULL, 0, NULL) != DISP_CHANGE_SUCCESSFUL) {
+		LARGE_INTEGER commit_start, commit_end, timing_frequency;
+		QueryPerformanceFrequency(&timing_frequency);
+		QueryPerformanceCounter(&commit_start);
+		LONG commit_status = ChangeDisplaySettingsEx(NULL, NULL, NULL, 0, NULL);
+		QueryPerformanceCounter(&commit_end);
+		DBGPRINT("ResizeTiming commit status=%ld elapsed_us=%I64d end_qpc=%I64d frequency=%I64d\n",
+				 commit_status, (commit_end.QuadPart - commit_start.QuadPart) * 1000000 / timing_frequency.QuadPart,
+				 commit_end.QuadPart, timing_frequency.QuadPart);
+		if (commit_status != DISP_CHANGE_SUCCESSFUL) {
 			ERR("ChangeDisplaySettingsEx commit failed\n");
 			// The commit failed, so nothing was applied. Leave every request pending so
 			// it is retried on the next event instead of being silently dropped.
@@ -561,38 +597,35 @@ int ClearPendingResolutions(const std::vector<disp_resolution_ack> &applied_reso
 
 int IsSystemLocked()
 {
-	FILE *fp;
-	char buffer[128];
-	int status = TRUE;
-
-	// Run the PowerShell command to get the system lock status
-	fp =
-		_popen("powershell.exe -WindowStyle Hidden -Command \"(quser 2>$null) -and (get-process logonui -ea 0)\"", "r");
-	if (fp == NULL) {
-		ERR("Failed to run PowerShell command.\n");
+	DWORD session_id = 0;
+	if (!ProcessIdToSessionId(GetCurrentProcessId(), &session_id)) {
+		ERR("Cannot determine the enabler session (error=%lu)\n", GetLastError());
+		return INTELVIRTDISPLAYENABLER_FAILURE;
+	}
+	if (session_id == 0) {
 		return INTELVIRTDISPLAYENABLER_FAILURE;
 	}
 
-	// Read the output of the PowerShell command
-	while (fgets(buffer, sizeof(buffer), fp) != NULL) {
-		// Check if the output is "true" (indicating locked) and act accordingly
-		if (strstr(buffer, "True") != NULL) {
-			DBGPRINT("System is locked\n");
-			status = TRUE;
-		} else if (strstr(buffer, "False") != NULL) {
-			DBGPRINT("System is unlocked\n");
-			status = FALSE;
-		} else {
-			ERR("Unexpected output\n");
-			status = INTELVIRTDISPLAYENABLER_FAILURE;
+	LPWSTR buffer = NULL;
+	DWORD bytes = 0;
+	if (!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, session_id, WTSSessionInfoEx, &buffer, &bytes)) {
+		ERR("WTS session lock query failed (session=%lu, error=%lu)\n", session_id, GetLastError());
+		return INTELVIRTDISPLAYENABLER_FAILURE;
+	}
+
+	int status = INTELVIRTDISPLAYENABLER_FAILURE;
+	if (buffer != NULL && bytes >= sizeof(WTSINFOEXW)) {
+		const WTSINFOEXW *info = reinterpret_cast<const WTSINFOEXW *>(buffer);
+		if (info->Level == 1 && info->Data.WTSInfoExLevel1.SessionId == session_id) {
+			const WTSINFOEX_LEVEL1_W &session = info->Data.WTSInfoExLevel1;
+			if (session.SessionState != WTSActive || session.SessionFlags == WTS_SESSIONSTATE_LOCK) {
+				status = 1;
+			} else if (session.SessionFlags == WTS_SESSIONSTATE_UNLOCK) {
+				status = 0;
+			}
 		}
 	}
-
-	// Close the pipe and print any errors
-	if (_pclose(fp) != 0) {
-		ERR("Error occurred while running PowerShell command.\n");
-		return INTELVIRTDISPLAYENABLER_FAILURE;
-	}
+	WTSFreeMemory(buffer);
 
 	return status;
 }
