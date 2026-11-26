@@ -153,7 +153,7 @@ public:
 	void SetFrameBufferObj(VioGpuObj *buf, FrameBufSlot bufType);
 	void SwapFramebuffer();
 	void SetCurrentModeIndex(USHORT idx) { m_CurrentMode = idx; }
-	void SetCustomDisplay(_In_ USHORT xres, _In_ USHORT yres);
+	void SetCustomDisplay(_In_ ULONG xres, _In_ ULONG yres);
 	void SetVideoModeInfo(UINT Idx, PGPU_DISP_MODE_EXT pModeInfo);
 	void Reset();
 

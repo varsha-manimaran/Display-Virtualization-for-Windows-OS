@@ -860,7 +860,7 @@ BOOLEAN VioGpuAdapterLite::GetDisplayInfo(UINT32 screen_num)
 		m_CtrlQueue.ReleaseBuffer(vbuf);
 		if (xres && yres) {
 			DBGPRINT("(%dx%d)\n", xres, yres);
-			m_screen[screen_num].SetCustomDisplay((USHORT)xres, (USHORT)yres);
+			m_screen[screen_num].SetCustomDisplay(xres, yres);
 		}
 	}
 	return TRUE;
@@ -937,6 +937,7 @@ void VioGpuAdapterLite::AddEdidModes(UINT32 screen_num)
 			m_screen[screen_num].gpu_disp_mode_ext[i].refresh = qemu_modelist[i].rr;
 		}
 	} else {
+		clamp_preferred_display_mode(&m_screen[screen_num].mode_list);
 		/* Clamp to MAX_MODELIST_SIZE to prevent writing past gpu_disp_mode_ext[] */
 		unsigned int limit = m_screen[screen_num].mode_list.modelist_size;
 		if (limit > OUTPUT_MODELIST_SIZE) {
@@ -967,7 +968,7 @@ void ScreenInfo::SetVideoModeInfo(UINT Idx, PGPU_DISP_MODE_EXT pModeInfo)
 	pMode->VisScreenHeight = pModeInfo->YResolution;
 }
 
-void ScreenInfo::SetCustomDisplay(_In_ USHORT xres, _In_ USHORT yres)
+void ScreenInfo::SetCustomDisplay(_In_ ULONG xres, _In_ ULONG yres)
 {
 	PAGED_CODE();
 	TRACING();
@@ -976,8 +977,8 @@ void ScreenInfo::SetCustomDisplay(_In_ USHORT xres, _In_ USHORT yres)
 	if (xres < MIN_WIDTH_SIZE || yres < MIN_HEIGHT_SIZE) {
 		WARNING("(%dx%d) less than (%dx%d)\n", xres, yres, MIN_WIDTH_SIZE, MIN_HEIGHT_SIZE);
 	}
-	tmpModeInfo.XResolution = max(MIN_WIDTH_SIZE, xres);
-	tmpModeInfo.YResolution = max(MIN_HEIGHT_SIZE, yres);
+	tmpModeInfo.XResolution = (USHORT)clamp_display_width(xres);
+	tmpModeInfo.YResolution = (USHORT)clamp_display_height(yres);
 
 	m_CustomMode = (USHORT)((m_CustomMode == m_ModeCount - 1) ? m_ModeCount - 2 : m_ModeCount - 1);
 
@@ -1004,8 +1005,8 @@ NTSTATUS VioGpuAdapterLite::GetModeList(DXGK_DISPLAY_INFORMATION *pDispInfo)
 
 		ProcessEdid(i);
 		while ((ModeCount < MAX_MODELIST_SIZE) &&
-			   (m_screen[i].gpu_disp_mode_ext[ModeCount].XResolution >= MIN_WIDTH_SIZE) &&
-			   (m_screen[i].gpu_disp_mode_ext[ModeCount].YResolution >= MIN_HEIGHT_SIZE))
+			   (m_screen[i].gpu_disp_mode_ext[ModeCount].XResolution != 0) &&
+			   (m_screen[i].gpu_disp_mode_ext[ModeCount].YResolution != 0))
 			ModeCount++;
 
 		ModeCount += 2;
@@ -1048,7 +1049,8 @@ NTSTATUS VioGpuAdapterLite::GetModeList(DXGK_DISPLAY_INFORMATION *pDispInfo)
 			// Accept every mode down to the scanout minimum. The UMD advertises the
 			// same EDID list to Windows, so filtering against the boot DisplayInfo
 			// (1024x768) here would make SetCurrentModeExt reject modes the OS offers.
-			if (tmpModeInfo->XResolution >= MIN_WIDTH_SIZE && tmpModeInfo->YResolution >= MIN_HEIGHT_SIZE) {
+			if (tmpModeInfo->XResolution >= MIN_WIDTH_SIZE && tmpModeInfo->XResolution <= MAX_WIDTH_SIZE &&
+				tmpModeInfo->YResolution >= MIN_HEIGHT_SIZE && tmpModeInfo->YResolution <= MAX_HEIGHT_SIZE) {
 				m_screen[i].m_ModeNumbers[SuitableModeCount] = SuitableModeCount;
 				m_screen[i].SetVideoModeInfo(SuitableModeCount, tmpModeInfo);
 				if (tmpModeInfo->XResolution == NOM_WIDTH_SIZE && tmpModeInfo->YResolution == NOM_HEIGHT_SIZE) {

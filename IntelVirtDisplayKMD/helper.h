@@ -29,6 +29,8 @@
 
 #pragma once
 
+#include "..\EDIDParser\edidshared.h"
+
 extern "C" {
 
 #define __CPLUSPLUS
@@ -84,10 +86,10 @@ extern "C" {
 #define BITS_PER_BYTE 8
 
 #define POINTER_SIZE 128
-#define MAX_WIDTH_SIZE 3840
-#define MAX_HEIGHT_SIZE 2160
-#define MIN_WIDTH_SIZE 640
-#define MIN_HEIGHT_SIZE 480
+#define MAX_WIDTH_SIZE DISPLAY_MAX_WIDTH
+#define MAX_HEIGHT_SIZE DISPLAY_MAX_HEIGHT
+#define MIN_WIDTH_SIZE DISPLAY_MIN_WIDTH
+#define MIN_HEIGHT_SIZE DISPLAY_MIN_HEIGHT
 #define NOM_WIDTH_SIZE 1024
 #define NOM_HEIGHT_SIZE 768
 #define VGPU_BPP 32

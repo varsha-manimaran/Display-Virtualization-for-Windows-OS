@@ -116,8 +116,10 @@ int get_edid_data(HANDLE devHandle, void *m, DWORD id, BOOL d_edid)
 
 	DBGPRINT("Modes\n");
 	for (i = 0; i < edata->mode_size; i++) {
-		// TRIMMING LOGIC: Restricting EDID size to 32 and discarding modes with width more than 3840 & less than 1024
-		if ((edata->mode_list[i].width <= WIDTH_UPPER_CAP) && (edata->mode_list[i].width >= WIDTH_LOWER_CAP) &&
+		if ((edata->mode_list[i].width >= DISPLAY_MIN_WIDTH) &&
+			(edata->mode_list[i].width <= DISPLAY_MAX_WIDTH) &&
+			(edata->mode_list[i].height >= DISPLAY_MIN_HEIGHT) &&
+			(edata->mode_list[i].height <= DISPLAY_MAX_HEIGHT) &&
 			(edid_mode_index < monitor->szModeList) &&
 			(is_blacklist(edata->mode_list[i].width, edata->mode_list[i].height) == 0)) {
 			monitor->pModeList[edid_mode_index].Width = edata->mode_list[i].width;

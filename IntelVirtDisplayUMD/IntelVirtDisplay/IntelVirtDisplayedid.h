@@ -20,9 +20,8 @@
 #include <initguid.h>
 #include "Driver.h"
 #include "IntelVirtDisplaycommon.h"
+#include "..\..\EDIDParser\edidshared.h"
 
-#define WIDTH_UPPER_CAP 3840 // 3840x2160
-#define WIDTH_LOWER_CAP 640	 // 640x480
 #define REFRESH_RATE_59 59	 // 59Hz
 #define REFRESH_RATE_60 60	 // 60Hz
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
